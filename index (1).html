@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Reader</title>
+<style>
+:root{--bg:#f6f5f1;--fg:#1d1d1b;--mute:#6b6a64;--line:#d9d6cc;--hl:#ffe08a;--ac:#1f5f5b;--acfg:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#161715;--fg:#e8e6df;--mute:#9a988f;--line:#33342f;--hl:#5a4a12;--ac:#6fc3bb;--acfg:#10201e}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);padding:calc(8px + env(safe-area-inset-top)) 14px 8px;display:flex;gap:12px;align-items:center}
+#status{color:var(--mute);font-size:.85rem;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button,.btn,select{font:inherit;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:8px;padding:8px 14px;min-height:44px}
+.btn{cursor:pointer;display:inline-flex;align-items:center}
+button.main{background:var(--ac);color:var(--acfg);border-color:var(--ac);min-width:96px}
+button:focus-visible,.btn:focus-within,select:focus-visible,input:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+#text{max-width:38em;margin:0 auto;padding:20px 18px calc(180px + env(safe-area-inset-bottom));font:1.15rem/1.75 Georgia,'Iowan Old Style',serif}
+#text p{margin:0 0 1em}
+#text span{cursor:pointer;border-radius:3px}
+#text span.on{background:var(--hl)}
+#empty{color:var(--mute);text-align:center;padding:18vh 24px;font:1rem/1.5 system-ui,sans-serif}
+#dock{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:10px 14px calc(10px + env(safe-area-inset-bottom))}
+#dock .row{display:flex;gap:10px;justify-content:center;max-width:38em;margin:0 auto}
+details{max-width:38em;margin:8px auto 0}
+summary{color:var(--mute);font-size:.9rem;cursor:pointer;padding:4px 0}
+.grid{display:grid;grid-template-columns:5.5em 1fr 3em;gap:8px 10px;align-items:center;margin-top:8px;font-size:.9rem}
+.grid select{grid-column:2/4;width:100%}
+input[type=range]{width:100%;accent-color:var(--ac)}
+output{color:var(--mute);text-align:right}
+#err{color:#b3261e;font-size:.85rem;max-width:38em;margin:6px auto 0}
+.sr{display:none}
+</style>
+</head>
+<body>
+<header>
+  <label class="btn">Open book<input id="file" class="sr" type="file" accept=".epub,.pdf,application/epub+zip,application/pdf"></label>
+  <div id="status">No book open</div>
+</header>
+<main id="text"><div id="empty">Open an EPUB or PDF to start listening. Tap any sentence to start from there.</div></main>
+<audio id="out" class="sr"></audio>
+<div id="dock">
+  <div class="row">
+    <button id="back">Back</button>
+    <button id="pp" class="main">Play</button>
+    <button id="fwd">Next</button>
+  </div>
+  <details>
+    <summary>Voice, speed and pitch</summary>
+    <div class="grid">
+      <label for="engine">Engine</label>
+      <select id="engine">
+        <option value="kokoro">Kokoro (natural, downloads once)</option>
+        <option value="system">System voices (instant)</option>
+      </select>
+      <label for="voice">Voice</label>
+      <select id="voice"></select>
+      <label for="speed">Speed</label><input id="speed" type="range" min="0.6" max="2" step="0.05"><output id="speedv"></output>
+      <label for="pitch">Pitch</label><input id="pitch" type="range" min="0.7" max="1.4" step="0.05"><output id="pitchv"></output>
+    </div>
+  </details>
+  <div id="err" role="alert"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script>
+const $=s=>document.querySelector(s);
+const load=(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:JSON.parse(v)}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+const cfg=Object.assign({engine:'kokoro',voice:'af_heart',sv:'',speed:1,pitch:1},load('cfg',{}));
+const S={sents:[],i:0,run:0,playing:false,tts:null,cache:new Map(),q:Promise.resolve(),key:''};
+const status=t=>$('#status').textContent=t;
+const fail=t=>{$('#err').textContent=t||''};
+
+/* ---------- reading books ---------- */
+async function readEpub(f){
+  const Z=await JSZip.loadAsync(f);
+  const txt=p=>Z.file(decodeURIComponent(p)).async('string');
+  const xml=s=>new DOMParser().parseFromString(s,'application/xml');
+  const opfPath=xml(await txt('META-INF/container.xml')).querySelector('rootfile').getAttribute('full-path');
+  const opf=xml(await txt(opfPath));
+  const base=opfPath.includes('/')?opfPath.slice(0,opfPath.lastIndexOf('/')+1):'';
+  const man={};
+  opf.querySelectorAll('manifest > item').forEach(n=>man[n.getAttribute('id')]=n.getAttribute('href'));
+  const out=[];
+  for(const r of opf.querySelectorAll('spine > itemref')){
+    const href=man[r.getAttribute('idref')];
+    const file=href&&Z.file(decodeURIComponent(base+href));
+    if(!file)continue;
+    const d=new DOMParser().parseFromString(await file.async('string'),'text/html');
+    d.querySelectorAll('script,style,nav').forEach(n=>n.remove());
+    d.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote').forEach(n=>{
+      if(n.querySelector('p,li'))return;
+      const t=n.textContent.replace(/\s+/g,' ').trim();
+      if(t)out.push(t);
+    });
+  }
+  return out;
+}
+
+async function readPdf(f){
+  const V='4.10.38',B='https://cdn.jsdelivr.net/npm/pdfjs-dist@'+V+'/build/';
+  const pdfjs=await import(B+'pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc=B+'pdf.worker.min.mjs';
+  const pdf=await pdfjs.getDocument({data:await f.arrayBuffer()}).promise;
+  const pages=[];
+  for(let n=1;n<=pdf.numPages;n++){
+    status('Reading page '+n+' of '+pdf.numPages+'…');
+    const tc=await(await pdf.getPage(n)).getTextContent();
+    const lines=[];let y=null,cur='';
+    for(const it of tc.items){
+      if(!('str' in it))continue;
+      const yy=Math.round(it.transform[5]);
+      if(y!==null&&Math.abs(yy-y)>3){lines.push(cur.trim());cur=''}
+      y=yy;cur+=it.str;
+    }
+    lines.push(cur.trim());
+    pages.push(lines.filter(Boolean));
+  }
+  // drop running headers/footers: first/last lines repeated on many pages, and bare page numbers
+  const norm=l=>l.replace(/\d+/g,'#').toLowerCase();
+  const cnt={};
+  pages.forEach(p=>new Set([p[0],p[p.length-1]].filter(Boolean).map(norm)).forEach(k=>cnt[k]=(cnt[k]||0)+1));
+  const lim=Math.max(3,pages.length*.3);
+  const lines=pages.flatMap(p=>p.filter((l,i)=>!((i===0||i===p.length-1)&&cnt[norm(l)]>=lim)&&!/^(page\s*)?\d+$/i.test(l)));
+  const lens=lines.map(l=>l.length).sort((a,b)=>a-b);
+  const full=lens[Math.floor(lens.length*.9)]||80;
+  const paras=[];let cur='';
+  for(const l of lines){
+    cur=!cur?l:/[-‐]$/.test(cur)&&/^[a-z]/.test(l)?cur.slice(0,-1)+l:cur+' '+l;
+    if(l.length<full*.6&&/[.!?"”’)]$/.test(l)){paras.push(cur);cur=''}
+  }
+  if(cur)paras.push(cur);
+  return paras;
+}
+
+/* ---------- sentences ---------- */
+function split(t){
+  const m=t.match(/[^.!?…]+(?:[.!?…]+["'”’)\]]*|$)\s*/g)||[t];
+  const o=[];
+  for(const s of m){
+    let x=s.trim();if(!x)continue;
+    while(x.length>300){ // break very long sentences at a comma or space
+      let k=x.lastIndexOf(', ',300);if(k<80)k=x.lastIndexOf(' ',300);if(k<1)k=300;
+      o.push(x.slice(0,k+1).trim());x=x.slice(k+1).trim();
+    }
+    if(o.length&&o[o.length-1].length<25)o[o.length-1]+=' '+x;else o.push(x);
+  }
+  return o;
+}
+
+function setBook(paras,name,key){
+  pause();S.cache.clear();S.sents=[];S.key=key;
+  const box=$('#text');box.textContent='';
+  if(!paras.length){box.innerHTML='<div id="empty">No readable text found. Scanned PDFs need OCR first.</div>';status(name);return}
+  paras.forEach(p=>{
+    const el=document.createElement('p');
+    split(p).forEach(s=>{const sp=document.createElement('span');sp.textContent=s+' ';sp.dataset.i=S.sents.length;S.sents.push(s);el.append(sp)});
+    box.append(el);
+  });
+  S.i=Math.min(load('pos:'+key,0),S.sents.length-1);
+  if('mediaSession' in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:name});
+  mark();status(name+' · '+S.sents.length+' sentences');
+}
+
+function mark(){
+  const old=$('#text span.on');if(old)old.classList.remove('on');
+  const el=$('#text span[data-i="'+S.i+'"]');
+  if(el){el.classList.add('on');el.scrollIntoView({block:'center',behavior:'smooth'})}
+  if(S.key)save('pos:'+S.key,S.i);
+}
+
+/* ---------- engines ---------- */
+async function loadKokoro(){
+  if(S.tts)return;
+  status('Loading voice model…');
+  let KokoroTTS;
+  try{({KokoroTTS}=await import('https://cdn.jsdelivr.net/npm/kokoro-js@1.2.0/+esm'))}
+  catch(e){throw new Error('step 1, loading the code from cdn.jsdelivr.net failed ('+e.message+')')}
+  let file='';
+  try{
+    S.tts=await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX',{
+      dtype:'q8',device:'wasm',
+      progress_callback:p=>{if(p.file)file=p.file;if(p.status==='progress')status('Downloading voice model '+Math.round(p.progress)+'%')}
+    });
+  }catch(e){throw new Error('step 2, downloading model files from huggingface.co or the runtime from cdn.jsdelivr.net failed'+(file?' on '+file:'')+' ('+e.message+')')}
+  fillVoices();
+}
+
+function synth(i){
+  if(i>=S.sents.length)return null;
+  const k=[i,cfg.voice,cfg.speed,cfg.pitch].join('|');
+  if(!S.cache.has(k)){
+    // playback runs at the pitch ratio, so ask Kokoro for speed/pitch to land on the chosen speed
+    const sp=Math.min(2,Math.max(.5,cfg.speed/cfg.pitch)),voice=cfg.voice,pitch=cfg.pitch;
+    const job=S.q.then(async()=>{
+      const t0=performance.now();
+      const a=await S.tts.generate(S.sents[i],{voice,speed:sp});
+      const secs=a.audio.length/a.sampling_rate/pitch,dt=(performance.now()-t0)/1000;
+      status('Kokoro: '+(secs/dt).toFixed(1)+'× faster than playback'+(secs/dt<1?' (too slow, expect gaps)':''));
+      return a;
+    });
+    S.q=job.catch(()=>{});
+    S.cache.set(k,job);
+  }
+  return S.cache.get(k);
+}
+function gc(){for(const k of S.cache.keys())if(+k.split('|')[0]<S.i-1)S.cache.delete(k)}
+
+function audioInit(){
+  if(S.ctx)return;
+  S.ctx=new AudioContext();
+  S.dest=S.ctx.createMediaStreamDestination();
+  $('#out').srcObject=S.dest.stream; // routed through an audio element so Android keeps it alive and shows lock-screen controls
+}
+function playBuf(a){
+  return new Promise(res=>{
+    const b=S.ctx.createBuffer(1,a.audio.length,a.sampling_rate);
+    b.copyToChannel(a.audio,0);
+    const n=S.ctx.createBufferSource();
+    n.buffer=b;n.playbackRate.value=cfg.pitch;n.connect(S.dest);
+    S.node=n;n.onended=res;n.start();
+  });
+}
+function speak(t){
+  return new Promise(res=>{
+    const u=new SpeechSynthesisUtterance(t);
+    const v=speechSynthesis.getVoices().find(v=>v.voiceURI===cfg.sv);
+    if(v)u.voice=v;u.rate=cfg.speed;u.pitch=cfg.pitch;
+    u.onend=u.onerror=res;speechSynthesis.speak(u);
+  });
+}
+
+/* ---------- playback ---------- */
+async function play(){
+  if(!S.sents.length)return;
+  const my=++S.run;stopSound();S.playing=true;ui();fail();
+  try{
+    if(cfg.engine==='kokoro'){await loadKokoro();audioInit();await S.ctx.resume();await $('#out').play()}
+    while(my===S.run&&S.i<S.sents.length){
+      mark();
+      if(cfg.engine==='kokoro'){
+        const cur=synth(S.i);for(let k=1;k<=3;k++)synth(S.i+k);gc();
+        const a=await cur;if(my!==S.run)return;
+        await playBuf(a);
+      }else await speak(S.sents[S.i]);
+      if(my!==S.run)return;
+      S.i++;
+    }
+  }catch(e){fail('Playback problem: '+e.message);S.playing=false;ui();return}
+  if(my===S.run){S.playing=false;ui()}
+}
+function stopSound(){try{S.node&&S.node.stop()}catch{}speechSynthesis.cancel()}
+function pause(){S.run++;S.playing=false;stopSound();ui()}
+function go(d){S.i=Math.max(0,Math.min(S.sents.length-1,S.i+d));S.playing?play():mark()}
+function ui(){$('#pp').textContent=S.playing?'Pause':'Play'}
+
+/* ---------- controls ---------- */
+function fillVoices(){
+  const sel=$('#voice');sel.textContent='';
+  if(cfg.engine==='kokoro'){
+    const v=S.tts?S.tts.voices:{af_heart:{name:'heart',gender:'Female'}};
+    Object.keys(v).filter(id=>/^[ab]/.test(id)).forEach(id=>{
+      const o=new Option((v[id].name||id)+' ('+(id[0]==='a'?'US':'UK')+', '+(v[id].gender||'').toLowerCase()+')',id);
+      sel.append(o);
+    });
+    sel.value=cfg.voice;
+  }else{
+    speechSynthesis.getVoices().filter(v=>/^en/i.test(v.lang)).forEach(v=>sel.append(new Option(v.name+' ('+v.lang+')',v.voiceURI)));
+    if(cfg.sv)sel.value=cfg.sv;
+  }
+}
+function sync(){
+  $('#engine').value=cfg.engine;
+  $('#speed').value=cfg.speed;$('#speedv').textContent=(+cfg.speed).toFixed(2)+'×';
+  $('#pitch').value=cfg.pitch;$('#pitchv').textContent=(+cfg.pitch).toFixed(2);
+}
+function changed(){save('cfg',cfg);sync();S.cache.clear()}
+
+$('#file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  fail();pause();status('Reading '+f.name+'…');
+  try{
+    const paras=/\.pdf$/i.test(f.name)?await readPdf(f):await readEpub(f);
+    setBook(paras,f.name.replace(/\.(epub|pdf)$/i,''),f.name+'|'+f.size);
+  }catch(err){status('Could not open the file');fail(f.name+': '+err.message)}
+};
+$('#pp').onclick=()=>S.playing?pause():play();
+$('#back').onclick=()=>go(-1);
+$('#fwd').onclick=()=>go(1);
+$('#text').onclick=e=>{const s=e.target.closest('span');if(!s)return;S.i=+s.dataset.i;S.playing?play():mark()};
+$('#engine').onchange=e=>{pause();cfg.engine=e.target.value;fillVoices();changed()};
+$('#voice').onchange=e=>{cfg[cfg.engine==='kokoro'?'voice':'sv']=e.target.value;changed()};
+$('#speed').oninput=e=>{cfg.speed=+e.target.value;changed()};
+$('#pitch').oninput=e=>{cfg.pitch=+e.target.value;changed()};
+speechSynthesis.onvoiceschanged=()=>{if(cfg.engine==='system')fillVoices()};
+if('mediaSession' in navigator){
+  const m=navigator.mediaSession;
+  m.setActionHandler('play',()=>play());m.setActionHandler('pause',pause);
+  m.setActionHandler('nexttrack',()=>go(1));m.setActionHandler('previoustrack',()=>go(-1));
+}
+sync();fillVoices();
+</script>
+</body>
+</html>
